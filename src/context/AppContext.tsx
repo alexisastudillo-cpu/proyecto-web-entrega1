@@ -1,6 +1,8 @@
-import React, { createContext, useContext, useState } from 'react';
+import React, { createContext, useContext, useState, useEffect } from 'react';
 import { User, Project, Task, TaskStatus } from '../types';
-import { MOCK_USERS, MOCK_PROJECTS, MOCK_TASKS } from '../data/mockData';
+import { MOCK_USERS } from '../data/mockData';
+
+const API_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000/api';
 
 interface ToastMessage {
   id: string;
@@ -33,9 +35,10 @@ const AppContext = createContext<AppContextType | undefined>(undefined);
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [currentUser, setCurrentUser] = useState<User>(MOCK_USERS[0]);
-  const [users] = useState<User[]>(MOCK_USERS);
-  const [projects, setProjects] = useState<Project[]>(MOCK_PROJECTS);
-  const [tasks, setTasks] = useState<Task[]>(MOCK_TASKS);
+  const [token, setToken] = useState<string>('');
+  const [users, setUsers] = useState<User[]>(MOCK_USERS.slice(0, 4));
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [tasks, setTasks] = useState<Task[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [simulateNetworkError, setSimulateNetworkError] = useState<boolean>(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -43,115 +46,208 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const showToast = (type: 'success' | 'error' | 'info', text: string) => {
     const id = Date.now().toString();
     setToasts((prev) => [...prev, { id, type, text }]);
-    setTimeout(() => dismissToast(id), 4000);
+    setTimeout(() => dismissToast(id), 4500);
   };
 
   const dismissToast = (id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   };
 
-  // Simula latencia de red y posibles fallos de servidor (500)
-  const simulateRequest = async (): Promise<boolean> => {
-    setIsLoading(true);
-    await new Promise((resolve) => setTimeout(resolve, 450));
-    setIsLoading(false);
-
+  const apiFetch = async (endpoint: string, options: RequestInit = {}, authToken = token) => {
     if (simulateNetworkError) {
-      showToast('error', 'Error simulado (500): No se pudo conectar con el servidor.');
-      return false;
+      throw new Error('Error simulado (500): Fallo de conexión con la API.');
     }
-    return true;
+    const res = await fetch(`${API_URL}${endpoint}`, {
+      ...options,
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        ...options.headers,
+      },
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.message || `Error HTTP ${res.status}`);
+    }
+    return data;
   };
 
-  const switchUser = (userId: string) => {
-    const found = users.find((u) => u.id === userId);
-    if (found) {
-      setCurrentUser(found);
-      showToast('info', `Sesión cambiada a ${found.name} (${found.role})`);
+  const loadAllData = async (activeToken: string) => {
+    setIsLoading(true);
+    try {
+      const [usersData, projectsData, tasksData] = await Promise.all([
+        apiFetch('/users', {}, activeToken),
+        apiFetch('/projects', {}, activeToken),
+        apiFetch('/tasks', {}, activeToken),
+      ]);
+      setUsers(usersData);
+      setProjects(projectsData);
+      setTasks(tasksData);
+    } catch (err: any) {
+      showToast('error', err.message);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const loginAsEmail = async (email: string) => {
+    setIsLoading(true);
+    try {
+      const data = await apiFetch(
+        '/login',
+        {
+          method: 'POST',
+          body: JSON.stringify({ email, password: 'password123' }),
+        },
+        ''
+      );
+      setToken(data.token);
+      setCurrentUser(data.user);
+      await loadAllData(data.token);
+    } catch (err: any) {
+      showToast('error', `Error de autenticación: ${err.message}`);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loginAsEmail('admin@empresa.com');
+  }, []);
+
+  const switchUser = async (userId: string) => {
+    const target = users.find((u) => u.id === userId);
+    if (target) {
+      await loginAsEmail(target.email);
+      showToast('info', `Autenticado en API como ${target.name} (${target.role})`);
     }
   };
 
   const addProject = async (data: Omit<Project, 'id'>) => {
-    if (!(await simulateRequest())) return false;
-    const newProject: Project = {
-      ...data,
-      id: `p${Date.now()}`,
-      memberIds: Array.from(new Set([data.leaderId, ...data.memberIds])),
-    };
-    setProjects((prev) => [newProject, ...prev]);
-    showToast('success', 'Proyecto creado correctamente.');
-    return true;
+    setIsLoading(true);
+    try {
+      await apiFetch('/projects', { method: 'POST', body: JSON.stringify(data) });
+      await loadAllData(token);
+      showToast('success', 'Proyecto guardado en PostgreSQL.');
+      return true;
+    } catch (err: any) {
+      showToast('error', err.message);
+      return false;
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   const updateProject = async (updated: Project) => {
-    if (!(await simulateRequest())) return false;
-    setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
-    showToast('success', 'Proyecto actualizado.');
-    return true;
+    setIsLoading(true);
+    try {
+      await apiFetch(`/projects/${updated.id}`, { method: 'PUT', body: JSON.stringify(updated) });
+      await loadAllData(token);
+      showToast('success', 'Proyecto actualizado en PostgreSQL.');
+      return true;
+    } catch (err: any) {
+      showToast('error', err.message);
+      return false;
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   const assignMemberToProject = async (projectId: string, userId: string) => {
-    if (!(await simulateRequest())) return false;
-    setProjects((prev) =>
-      prev.map((p) =>
-        p.id === projectId && !p.memberIds.includes(userId)
-          ? { ...p, memberIds: [...p.memberIds, userId] }
-          : p
-      )
-    );
-    showToast('success', 'Integrante asignado al proyecto.');
-    return true;
+    setIsLoading(true);
+    try {
+      await apiFetch(`/projects/${projectId}/members`, {
+        method: 'POST',
+        body: JSON.stringify({ userId }),
+      });
+      await loadAllData(token);
+      showToast('success', 'Integrante asignado en base de datos.');
+      return true;
+    } catch (err: any) {
+      showToast('error', err.message);
+      return false;
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   const removeMemberFromProject = async (projectId: string, userId: string) => {
-    const hasAssignedTasks = tasks.some(
-      (t) => t.projectId === projectId && t.assigneeId === userId && t.status !== 'COMPLETADA'
-    );
-    if (hasAssignedTasks) {
-      showToast('error', 'No se puede remover: el integrante tiene tareas activas en este proyecto.');
+    setIsLoading(true);
+    try {
+      await apiFetch(`/projects/${projectId}/members/${userId}`, { method: 'DELETE' });
+      await loadAllData(token);
+      showToast('info', 'Integrante removido del proyecto.');
+      return true;
+    } catch (err: any) {
+      showToast('error', err.message);
       return false;
+    } finally {
+      setIsLoading(false);
     }
-    if (!(await simulateRequest())) return false;
-    setProjects((prev) =>
-      prev.map((p) =>
-        p.id === projectId ? { ...p, memberIds: p.memberIds.filter((id) => id !== userId) } : p
-      )
-    );
-    showToast('info', 'Integrante removido del proyecto.');
-    return true;
   };
 
   const addTask = async (data: Omit<Task, 'id' | 'createdAt'>) => {
-    if (!(await simulateRequest())) return false;
-    const newTask: Task = {
-      ...data,
-      id: `t${Date.now()}`,
-      createdAt: new Date().toISOString().split('T')[0],
-    };
-    setTasks((prev) => [newTask, ...prev]);
-    showToast('success', 'Tarea creada y asignada.');
-    return true;
+    setIsLoading(true);
+    try {
+      await apiFetch('/tasks', { method: 'POST', body: JSON.stringify(data) });
+      await loadAllData(token);
+      showToast('success', 'Tarea creada en PostgreSQL.');
+      return true;
+    } catch (err: any) {
+      showToast('error', err.message);
+      return false;
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   const updateTask = async (updated: Task) => {
-    if (!(await simulateRequest())) return false;
-    setTasks((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
-    showToast('success', 'Tarea actualizada correctamente.');
-    return true;
+    setIsLoading(true);
+    try {
+      await apiFetch(`/tasks/${updated.id}`, { method: 'PUT', body: JSON.stringify(updated) });
+      await loadAllData(token);
+      showToast('success', 'Tarea actualizada en PostgreSQL.');
+      return true;
+    } catch (err: any) {
+      showToast('error', err.message);
+      return false;
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   const changeTaskStatus = async (taskId: string, status: TaskStatus) => {
-    if (!(await simulateRequest())) return false;
-    setTasks((prev) => prev.map((t) => (t.id === taskId ? { ...t, status } : t)));
-    showToast('success', `Estado actualizado a ${status.replace('_', ' ')}`);
-    return true;
+    setIsLoading(true);
+    try {
+      await apiFetch(`/tasks/${taskId}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      });
+      await loadAllData(token);
+      showToast('success', 'Estado actualizado e historial registrado.');
+      return true;
+    } catch (err: any) {
+      showToast('error', err.message);
+      return false;
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   const deleteTask = async (taskId: string) => {
-    if (!(await simulateRequest())) return false;
-    setTasks((prev) => prev.filter((t) => t.id !== taskId));
-    showToast('info', 'Tarea eliminada.');
-    return true;
+    setIsLoading(true);
+    try {
+      await apiFetch(`/tasks/${taskId}`, { method: 'DELETE' });
+      await loadAllData(token);
+      showToast('info', 'Tarea eliminada de PostgreSQL.');
+      return true;
+    } catch (err: any) {
+      showToast('error', err.message);
+      return false;
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   return (
